@@ -1,0 +1,42 @@
+# Blueprint oficial de Render para el Backend (API REST + Socket.io) de El Buen Sabor
+# Puedes importarlo en Render -> Blueprints o usar estos mismos valores manualmente.
+services:
+  - type: web
+    name: el-buen-sabor-api
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_SSL
+        value: "true"
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 12h
+      - key: JWT_MESA_EXPIRES_IN
+        value: 6h
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: RESTAURANT_NAME
+        value: EL BUEN SABOR S.A.C.
+      - key: RESTAURANT_RUC
+        value: "20601234567"
+      - key: RESTAURANT_ADDRESS
+        value: Av. Gastronomia Peruana 450, Lima - Peru
+      - key: RESTAURANT_PHONE
+        value: "(01) 456-7890"
+      - key: YAPE_PLIN_NUMBER
+        value: 987 654 321
+      - key: YAPE_PLIN_OWNER
+        value: EL BUEN SABOR S.A.C.

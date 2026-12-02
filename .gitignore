@@ -1,0 +1,23 @@
+# Dependencias y compilaciones
+node_modules/
+dist/
+frontend/dist/
+coverage/
+
+# Secretos y variables de entorno (NUNCA subir a GitHub)
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# Archivos locales, plataformas y logs
+.vercel/
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

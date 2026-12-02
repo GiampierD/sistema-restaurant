@@ -1,0 +1,41 @@
+{
+  "name": "El Buen Sabor — Comida Criolla & Parrillas",
+  "short_name": "El Buen Sabor",
+  "description": "Carta digital QR, reservas de mesa, asistente SaborBot y gestión integral para El Buen Sabor.",
+  "lang": "es-PE",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FAF7F2",
+  "theme_color": "#171412",
+  "categories": ["food", "lifestyle", "business"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Reservar una Mesa",
+      "short_name": "Reservar",
+      "url": "/#reservar",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Portal del Personal",
+      "short_name": "Personal",
+      "url": "/staff/login",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}
