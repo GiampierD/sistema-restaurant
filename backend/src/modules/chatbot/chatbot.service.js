@@ -65,8 +65,155 @@ function obtenerPerfilProteina(plato) {
   };
 }
 
+const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite',
+  'gemini-flash-latest',
+  'gemini-3.5-flash',
+  'gemma-4-26b-a4b-it',
+];
+
+function esperar(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Capa 1: Consulta a Gemini API con catálogo en vivo de El Buen Sabor.
+ * Construye el historial alternando estrictamente user/model y comenzando siempre por user
+ * (evita rechazos cuando el saludo inicial del bot llega primero en el historial).
+ */
+function construirContentsGemini(historial, mensajeUsuario) {
+  const turnos = [];
+  for (const h of (historial || []).slice(-6)) {
+    const text = String(h?.text || '').trim().slice(0, 900);
+    if (!text) continue;
+    const role = h.role === 'assistant' ? 'model' : 'user';
+    if (turnos.length === 0 && role === 'model') continue;
+    const prev = turnos[turnos.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n${text}`;
+    } else {
+      turnos.push({ role, parts: [{ text }] });
+    }
+  }
+
+  const ultimo = turnos[turnos.length - 1];
+  const msgClean = String(mensajeUsuario || '').trim();
+  if (ultimo && ultimo.role === 'user') {
+    ultimo.parts[0].text = `${ultimo.parts[0].text}\n${msgClean}`;
+  } else {
+    turnos.push({ role: 'user', parts: [{ text: msgClean }] });
+  }
+  return turnos;
+}
+
+/**
+ * Extrae el texto final ignorando bloques internos de pensamiento (part.thought === true)
+ * que devuelven los modelos Gemini 3 / Gemma 4.
+ */
+function extraerTextoRespuestaGemini(data) {
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return '';
+
+  const visibles = parts
+    .filter((p) => !p?.thought && typeof p?.text === 'string' && p.text.trim())
+    .map((p) => p.text.trim());
+  if (visibles.length > 0) return visibles.join('\n');
+
+  return parts
+    .filter((p) => typeof p?.text === 'string' && p.text.trim())
+    .map((p) => p.text.trim())
+    .join('\n');
+}
+
+function parsearJsonGemini(rawText) {
+  const cleaned = String(rawText || '')
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (match) {
+      return JSON.parse(match[0]);
+    }
+    throw new Error('La respuesta no contiene un objeto JSON válido');
+  }
+}
+
+async function invocarModeloGemini({ modelName, systemPrompt, contents, timeoutMs }) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    modelName
+  )}:generateContent`;
+
+  const esGemma = /^gemma-/i.test(modelName);
+  const payloadContents = esGemma
+    ? contents.map((turn, idx) =>
+        idx === 0
+          ? { role: turn.role, parts: [{ text: `${systemPrompt}\n\nConsulta del cliente:\n${turn.parts[0].text}` }] }
+          : turn
+      )
+    : contents;
+
+  const requestBody = esGemma
+    ? {
+        contents: payloadContents,
+        generationConfig: { temperature: 0.4 },
+      }
+    : {
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents: payloadContents,
+        generationConfig: {
+          temperature: 0.4,
+          responseMimeType: 'application/json',
+        },
+      };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': env.gemini.apiKey,
+      },
+      signal: controller.signal,
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => '');
+      return { ok: false, status: resp.status, error: errBody.slice(0, 220) };
+    }
+
+    const data = await resp.json();
+    const rawText = extraerTextoRespuestaGemini(data);
+    if (!rawText) {
+      return { ok: false, status: 200, error: 'Respuesta vacía del modelo' };
+    }
+
+    const parsed = parsearJsonGemini(rawText);
+    return { ok: true, parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      status: err?.name === 'AbortError' ? 408 : 0,
+      error: `${err?.name || 'Error'}: ${err?.message || 'Error de red'}`,
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Capa 1: Consulta a Gemini API con catálogo en vivo de El Buen Sabor,
+ * reintento rápido ante picos 503 y cascada automática de modelos alternativos.
  */
 async function consultarGemini(mensajeUsuario, historial, catalogo) {
   if (!env.gemini.apiKey) return null;
@@ -95,7 +242,7 @@ Reglas ESTRICTAS:
 4. Si sugieres un combo (plato + bebida o postre), menciona brevemente el total estimado del combo en S/.
 5. Responde SIEMPRE en JSON válido con esta forma exacta:
 {
-  "mensaje": "Texto cálido, bien estructurado y claro en español peruano (puedes usar saltos de línea y viñetas breves)",
+  "mensaje": "Texto cálido, bien estructurado y claro en español peruano (sin asteriscos Markdown ni IDs internos como ID: 15; usa saltos de línea y guiones simples)",
   "platos_ids": [1, 2, 3, 4],
   "sugerencias": ["Pregunta rápida 1", "Pregunta rápida 2", "Pregunta rápida 3"]
 }
@@ -104,86 +251,78 @@ El arreglo platos_ids debe contener entre 1 y 5 IDs numéricos del catálogo.
 CATALOGO_DISPONIBLE:
 ${JSON.stringify(catalogoCompacto)}`;
 
-  const contents = [];
-  for (const h of (historial || []).slice(-6)) {
-    contents.push({
-      role: h.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: String(h.text || '').slice(0, 900) }],
-    });
-  }
-  contents.push({ role: 'user', parts: [{ text: mensajeUsuario }] });
+  const contents = construirContentsGemini(historial, mensajeUsuario);
+  const modelosAProbar = [...new Set([env.gemini.model, ...GEMINI_FALLBACK_MODELS].filter(Boolean))];
+  const validIds = new Set(catalogo.map((p) => p.id));
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    env.gemini.model
-  )}:generateContent`;
+  const startedAt = Date.now();
+  const MAX_TOTAL_MS = 24000;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
+  for (let i = 0; i < modelosAProbar.length; i += 1) {
+    const modelName = modelosAProbar[i];
+    const maxIntentos = i === 0 ? 2 : 1; // Reintento rápido en el modelo principal ante picos 503
 
-  try {
-    const resp = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': env.gemini.apiKey,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: systemPrompt }] },
+    for (let intento = 1; intento <= maxIntentos; intento += 1) {
+      const elapsed = Date.now() - startedAt;
+      const remaining = MAX_TOTAL_MS - elapsed;
+      if (remaining < 2500) {
+        console.warn('⚠️  [SaborBot/Gemini] Presupuesto de tiempo agotado → usando motor local.');
+        return null;
+      }
+
+      const res = await invocarModeloGemini({
+        modelName,
+        systemPrompt,
         contents,
-        generationConfig: {
-          temperature: 0.4,
-          responseMimeType: 'application/json',
-        },
-      }),
-    });
+        timeoutMs: Math.min(9000, remaining),
+      });
 
-    if (!resp.ok) {
-      const errBody = await resp.text().catch(() => '');
+      if (res.ok && res.parsed) {
+        const idsFiltrados = Array.isArray(res.parsed.platos_ids)
+          ? [...new Set(res.parsed.platos_ids.map(Number).filter((id) => validIds.has(id)))].slice(0, 5)
+          : [];
+
+        if (res.parsed.mensaje && idsFiltrados.length > 0) {
+          console.log(
+            `✨ [SaborBot/Gemini] Respondió OK con "${modelName}" en ${Date.now() - startedAt}ms (${idsFiltrados.length} platos).`
+          );
+          return {
+            modo: 'GEMINI',
+            modelo: modelName,
+            mensaje: String(res.parsed.mensaje),
+            platos_ids: idsFiltrados,
+            slotLabels: {},
+            sugerencias: Array.isArray(res.parsed.sugerencias) ? res.parsed.sugerencias.slice(0, 3) : [],
+          };
+        }
+
+        console.warn(
+          `⚠️  [SaborBot/Gemini] Modelo "${modelName}" devolvió JSON sin mensaje o sin IDs válidos → probando siguiente.`
+        );
+        break;
+      }
+
       console.warn(
-        `⚠️  [SaborBot/Gemini] HTTP ${resp.status} con modelo "${env.gemini.model}": ${errBody.slice(0, 260)} → usando motor local.`
+        `⚠️  [SaborBot/Gemini] "${modelName}" (intento ${intento}/${maxIntentos}) falló HTTP ${res.status}: ${res.error}`
       );
-      return null;
+
+      // Si es error de autenticación (401/403), no tiene sentido probar otros modelos
+      if (res.status === 401 || res.status === 403) {
+        console.warn('⚠️  [SaborBot/Gemini] Clave API rechazada (401/403) → usando motor local.');
+        return null;
+      }
+
+      // Solo reintentar el mismo modelo si es pico temporal 503
+      if (res.status === 503 && intento < maxIntentos) {
+        await esperar(600);
+        continue;
+      }
+      break;
     }
-    const data = await resp.json();
-    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) {
-      console.warn(`⚠️  [SaborBot/Gemini] Respuesta vacía del modelo "${env.gemini.model}" → usando motor local.`);
-      return null;
-    }
-
-    const cleanedJson = rawText
-      .trim()
-      .replace(/^```json\s*/i, '')
-      .replace(/^```\s*/i, '')
-      .replace(/\s*```$/i, '');
-
-    const parsed = JSON.parse(cleanedJson);
-    const validIds = new Set(catalogo.map((p) => p.id));
-    const idsFiltrados = Array.isArray(parsed.platos_ids)
-      ? [...new Set(parsed.platos_ids.map(Number).filter((id) => validIds.has(id)))].slice(0, 5)
-      : [];
-
-    if (!parsed.mensaje || idsFiltrados.length === 0) {
-      console.warn('⚠️  [SaborBot/Gemini] JSON sin mensaje o sin IDs válidos del catálogo → usando motor local.');
-      return null;
-    }
-
-    console.log(`✨ [SaborBot/Gemini] Respondió OK con "${env.gemini.model}" (${idsFiltrados.length} platos).`);
-
-    return {
-      modo: 'GEMINI',
-      mensaje: String(parsed.mensaje),
-      platos_ids: idsFiltrados,
-      slotLabels: {},
-      sugerencias: Array.isArray(parsed.sugerencias) ? parsed.sugerencias.slice(0, 3) : [],
-    };
-  } catch (err) {
-    console.warn(`⚠️  [SaborBot/Gemini] Error de red/parseo (${err.name || 'Error'}): ${err.message} → usando motor local.`);
-    return null;
-  } finally {
-    clearTimeout(timeout);
   }
+
+  console.warn('⚠️  [SaborBot/Gemini] Todos los modelos Gemini fallaron o saturados → usando motor local.');
+  return null;
 }
 
 /**
@@ -684,6 +823,7 @@ export async function generarRecomendacionChatbot({ sesionMesaId, mensaje, histo
 
   return {
     modo: resultado.modo,
+    modelo: resultado.modelo || null,
     mensaje: resultado.mensaje,
     platos,
     sugerencias: resultado.sugerencias,

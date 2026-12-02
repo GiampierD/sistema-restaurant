@@ -76,6 +76,7 @@ app.get('/api/health', async (_req, res) => {
       db: db.db,
       hora_db: db.now,
       chatbot_gemini_activo: Boolean(env.gemini.apiKey),
+      gemini_modelo: env.gemini.model,
     });
   } catch (error) {
     res.status(503).json({
